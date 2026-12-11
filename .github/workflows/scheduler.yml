@@ -1,0 +1,108 @@
+# ============================================================================
+#  Store scheduler (cron) — calls the store every 5 minutes.
+#  The store itself decides which jobs are due (Admin → Settings → System Scheduler).
+#  Setup guide: README.md in this folder.
+#
+#  Required repository secrets (Settings → Secrets and variables → Actions):
+#    APP_URL      your store address, e.g. https://paikaryshop.com   (no trailing slash needed)
+#    CRON_SECRET  the same value as CRON_SECRET on the store server (min 32 characters)
+#
+#  Security:
+#    • Every request is signed (HMAC-SHA256) with a fresh timestamp + one-time nonce.
+#      The secret itself is never sent, so a leaked log or a recorded request is useless.
+#    • No third-party actions: only bash, openssl and curl from the runner image.
+#    • The store answers with counts only (no customer data), so the logs are safe to read.
+# ============================================================================
+name: Store scheduler
+
+on:
+  schedule:
+    # Times are UTC. Every 5 minutes is the recommended rate.
+    # PRIVATE repository on the free GitHub plan: each run costs 1 billed minute (2,000 free per month),
+    # so use '*/30 * * * *' there (≈1,440 minutes/month). Jobs still run correctly, only later.
+    - cron: "*/5 * * * *"
+    # Keep-alive (1st of each month): GitHub switches off schedules in public repositories after
+    # 60 days without activity; this run re-enables the workflow through the API.
+    - cron: "17 3 1 * *"
+
+  # Run by hand from the Actions tab: leave "job" empty for a normal tick, or type one job key
+  # (shown in Admin → Settings → System Scheduler), e.g. marketing.campaigns
+  workflow_dispatch:
+    inputs:
+      job:
+        description: "Job key to run now (empty = normal tick)"
+        required: false
+        default: ""
+        type: string
+
+# No token permissions by default (least privilege).
+permissions: {}
+
+# Never run two ticks at the same time; a late tick waits instead of overlapping.
+concurrency:
+  group: store-scheduler
+  cancel-in-progress: false
+
+jobs:
+  tick:
+    name: Call the store
+    if: github.event.schedule != '17 3 1 * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Signed request
+        env:
+          APP_URL: ${{ secrets.APP_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          JOB: ${{ inputs.job }}
+          RUN_ID: gh-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          if [ -z "${APP_URL:-}" ] || [ -z "${CRON_SECRET:-}" ]; then
+            echo "::error::Add the APP_URL and CRON_SECRET repository secrets (see README.md)."; exit 1
+          fi
+          if [ "${#CRON_SECRET}" -lt 32 ]; then
+            echo "::error::CRON_SECRET must be at least 32 characters."; exit 1
+          fi
+          APP_URL="${APP_URL%/}"
+          if [ -n "${JOB:-}" ]; then
+            if ! [[ "$JOB" =~ ^[a-z0-9._-]{1,64}$ ]]; then echo "::error::Invalid job key."; exit 1; fi
+            PATH_PART="/api/cron/run/$JOB"
+          else
+            PATH_PART="/api/cron/tick"
+          fi
+
+          for ATTEMPT in 1 2 3; do
+            TS=$(date +%s)
+            NONCE=$(openssl rand -hex 16)
+            SIG=$(printf '%s.%s.POST.%s' "$TS" "$NONCE" "$PATH_PART" | openssl dgst -sha256 -hmac "$CRON_SECRET" -hex | awk '{print $NF}')
+            STATUS=$(curl -sS -o /tmp/resp.json -w '%{http_code}' --max-time 70 -X POST \
+              -H "X-Cron-Timestamp: $TS" -H "X-Cron-Nonce: $NONCE" -H "X-Cron-Signature: $SIG" \
+              -H "X-Cron-Request-Id: $RUN_ID" -H "User-Agent: store-scheduler/2.0" \
+              "$APP_URL$PATH_PART" || echo "000")
+            # The body holds counts only, e.g. {"ok":true,"ran":3,"failed":0,"skipped":0}
+            echo "Attempt $ATTEMPT → HTTP $STATUS $(head -c 300 /tmp/resp.json 2>/dev/null || true)"
+            case "$STATUS" in
+              2??) exit 0 ;;
+              401) echo "::error::Rejected (401). APP_URL or CRON_SECRET does not match the store, or the runner clock is off."; exit 1 ;;
+              404) echo "::error::Not found (404). Check APP_URL and the job key."; exit 1 ;;
+              409) echo "::notice::That job is already running."; exit 0 ;;
+              423) echo "::warning::That job is switched off in the store settings."; exit 0 ;;
+              503) echo "::error::The store has no valid CRON_SECRET configured."; exit 1 ;;
+            esac
+            sleep $((ATTEMPT * 10))   # 000 / 429 / 5xx: wait and retry with a new signature
+          done
+          echo "::error::The store did not answer successfully after 3 attempts."; exit 1
+
+  keepalive:
+    name: Keep the schedule enabled
+    if: github.event.schedule == '17 3 1 * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Re-enable this workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/scheduler.yml/enable" && echo "Schedule kept alive."
